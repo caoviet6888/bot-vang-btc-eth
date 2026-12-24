@@ -20,7 +20,7 @@ nav{position:fixed;left:0;right:0;bottom:0;display:grid;grid-template-columns:re
 <header><b>Bot PAPER</b><span id="state"></span><button id="run" data-act="run"></button></header>
 <div id="prices" class="grid"></div>
 <section id="t-chart">
-<div id="tf" class="row"></div><canvas id="cv"></canvas>
+<div id="tf" class="row"></div><canvas id="cv"></canvas><button id="latest" data-act="latest" style="width:100%;margin-top:8px;background:#7a5b12" hidden>Đang xem nến cũ · Bấm để về mới nhất</button>
 <div class="row"><button data-act="zin">Phóng to</button><button data-act="zout">Thu nhỏ</button><button data-act="older">◀ Cũ</button><button data-act="newer">Mới ▶</button></div>
 <div class="grid two"><button class="long" data-act="long">Vào LONG</button><button class="short" data-act="short">Vào SHORT</button></div>
 <div id="form" class="card" hidden></div><div id="review" class="card">Đang tải...</div>
@@ -42,6 +42,7 @@ const BOTS=[["mix","Tổng hợp 5 chỉ báo"],["ema","EMA 9/21 giao cắt"],["
 const SET=[["capital","Vốn giả (USDT)"],["risk","Rủi ro mỗi lệnh (%)"],["lev","Đòn bẩy (x)"],["atr","SL = mấy lần ATR"],["rr","TP = mấy lần SL"],["fee","Phí + trượt giá mỗi chiều (%)"]];
 let S={run:false,sym:SYMS[0],tf:"15m",tab:"chart",bars:70,off:0,orders:[],hist:[],seen:{},bots:{},set:{capital:1000,risk:1,lev:5,atr:1.5,rr:2,fee:0.07,trend:false,guard:true,tg:true}};
 try{S=Object.assign(S,JSON.parse(localStorage.getItem("bot4"))||{})}catch(e){}
+S.off=0;
 BOTS.forEach(b=>{if(!S.bots[b[0]])S.bots[b[0]]={on:b[0]==="mix",long:["15m","1h"],short:["15m","1h"]}});
 const $=id=>document.getElementById(id),PRICE={},CACHE={},OPEN={};
 let chart=null,F=null,busy=false,queue=[],lastErr="";
@@ -241,8 +242,9 @@ function draw(){
   g.save();g.beginPath();g.rect(0,0,PW,276);g.clip();
   path(I.hiB,"#56657d",y);path(I.loB,"#56657d",y);path(I.e50,"#e7b93c",y);path(I.e200,"#4c9bff",y);
   g.restore();
-  lines.forEach(l=>{if(l[0]>hi||l[0]<lo)return;g.strokeStyle=l[1];g.setLineDash(l[2]?[5,4]:[]);g.beginPath();g.moveTo(0,y(l[0]));g.lineTo(PW,y(l[0]));g.stroke();g.fillStyle=l[1];g.fillText(l[2],4,y(l[0])-3)});
+  lines.forEach(l=>{if(l[0]>hi||l[0]<lo)return;g.strokeStyle=l[1];g.setLineDash(l[2]?[5,4]:[]);g.beginPath();g.moveTo(0,y(l[0]));g.lineTo(PW,y(l[0]));g.stroke();g.fillStyle=l[1];g.fillText(l[2],4,y(l[0])<20?y(l[0])+12:y(l[0])-3)});
   g.setLineDash([]);
+  $("latest").hidden=!S.off;
   const ry=v=>290+(100-v)*0.72;
   [30,70].forEach(v=>{g.fillStyle="#243042";g.fillRect(0,ry(v),PW,1);g.fillStyle="#94a3b8";g.fillText(v,PW+4,ry(v)+4)});
   g.fillStyle="#94a3b8";g.fillText("RSI "+Math.round(I.rsi[end-1])+"   EMA50 vàng · EMA200 xanh · BB xám",4,287);
@@ -343,7 +345,7 @@ const ACT={
   sym(v){S.sym=v;S.off=0;F=null;renderForm();chart=null;show()},
   tf(v){S.tf=v;S.off=0;F=null;renderForm();chart=null;show()},
   zin(){S.bars=Math.max(30,S.bars-20);draw()},zout(){S.bars=Math.min(250,S.bars+20);draw()},
-  older(){S.off+=Math.round(S.bars/2);draw()},newer(){S.off-=Math.round(S.bars/2);draw()},
+  latest(){S.off=0;draw()},older(){S.off+=Math.round(S.bars/2);draw()},newer(){S.off-=Math.round(S.bars/2);draw()},
   long(){openForm(1)},short(){openForm(-1)},
   ftype(v){F.type=v;renderForm()},cancel(){F=null;renderForm()},
   confirm(){
@@ -385,8 +387,14 @@ document.addEventListener("input",e=>{
   if(d.s){const v=num(e.target.value);if(v>0||(d.s==="fee"&&v===0)){S.set[d.s]=v;save()}}
 });
 let drag=null;
-$("cv").addEventListener("touchstart",e=>{drag={x:e.touches[0].clientX,off:S.off}},{passive:true});
-$("cv").addEventListener("touchmove",e=>{if(!drag)return;S.off=drag.off+Math.round((e.touches[0].clientX-drag.x)/(($("cv").clientWidth-62)/S.bars));draw()},{passive:true});
+$("cv").addEventListener("touchstart",e=>{const t=e.touches[0];drag={x:t.clientX,y:t.clientY,off:S.off,mode:""}},{passive:true});
+$("cv").addEventListener("touchmove",e=>{
+  if(!drag)return;
+  const t=e.touches[0],dx=t.clientX-drag.x,dy=t.clientY-drag.y;
+  if(!drag.mode){if(Math.abs(dx)<12&&Math.abs(dy)<12)return;drag.mode=Math.abs(dx)>1.7*Math.abs(dy)?"pan":"scroll"}
+  if(drag.mode!=="pan")return;
+  S.off=drag.off+Math.round(dx/(($("cv").clientWidth-62)/S.bars));draw();
+},{passive:true});
 document.addEventListener("visibilitychange",()=>{if(!document.hidden){awake();tick()}});
 awake();show();tick();setInterval(tick,30000);
 `;
