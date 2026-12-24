@@ -7,6 +7,10 @@ keep_vars = true
 binding = "KV"
 id = "c5a404acc3e94762ac61b2a9ccfb00a0"
 
+# AI miễn phí của Cloudflare (Workers AI), dùng cho nút và bot "AI đọc biểu đồ"
+[ai]
+binding = "AI"
+
 [triggers]
 crons = ["*/5 * * * *"]
 [placement]
