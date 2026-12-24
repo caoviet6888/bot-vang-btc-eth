@@ -1,0 +1,11 @@
+name = "bot-vang-btc-eth"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+keep_vars = true
+
+[[kv_namespaces]]
+binding = "KV"
+id = "c5a404acc3e94762ac61b2a9ccfb00a0"
+
+[triggers]
+crons = ["*/5 * * * *"]
