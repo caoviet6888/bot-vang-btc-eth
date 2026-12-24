@@ -21,10 +21,10 @@ nav{position:fixed;left:0;right:0;bottom:0;display:grid;grid-template-columns:re
 <div id="prices" class="grid"></div>
 <section id="t-chart">
 <div id="tf" class="row"></div><div class="grid two"><button id="autobtn" data-act="auto">Tự chọn</button><button id="indbtn" data-act="indopen">Chỉ báo</button></div><div id="indlist" class="card" hidden></div><canvas id="cv"></canvas><div id="legend" class="wrap"></div><button id="latest" data-act="latest" style="width:100%;margin-top:8px;background:#7a5b12" hidden>Đang xem nến cũ · Bấm để về mới nhất</button>
-<button id="aiask" data-act="aiask" style="width:100%;margin-top:8px;background:#4c3a8f;font-weight:700">🤖 Hỏi AI đọc biểu đồ</button><div id="aicard" class="card"></div>
 <div class="row"><button data-act="zin">Phóng to</button><button data-act="zout">Thu nhỏ</button><button data-act="older">◀ Cũ</button><button data-act="newer">Mới ▶</button></div>
 <div class="grid two"><button class="long" data-act="long">Vào LONG</button><button class="short" data-act="short">Vào SHORT</button></div>
-<div id="form" class="card" hidden></div><div id="review" class="card">Đang tải...</div>
+<div id="form" class="card" hidden></div><div id="mlcard" class="card"></div><button id="aiask" data-act="aiask" style="width:100%;margin-top:8px;background:#4c3a8f;font-weight:700">🤖 Hỏi AI đọc biểu đồ</button><div id="aicard" class="card"></div>
+<div id="review" class="card">Đang tải...</div>
 </section>
 <section id="t-bot" hidden><div id="bots"></div><button data-act="matrix">Bảng xu hướng 3 mã</button><div id="matrix"></div></section>
 <section id="t-orders" hidden><div id="orders"></div></section>
@@ -189,16 +189,133 @@ function analyze(k,auto,chosen){
   const why=!pick.length?"":auto?(test.n<10?"Kiểm lại quá ít lệnh để tin":test.sum/test.n<=0.1?"Kiểm lại trên dữ liệu sau không đủ lãi":""):(test.n&&test.sum<=0?"Kiểm thử bộ này đang lỗ":"");
   return {I,rows,pick,comb,sig,test,why,dir:comb[k.length-1]};
 }
+/* Bot tự học: hồi quy logistic học từ nến đã đóng, chạy ngay trên điện thoại (không tốn tiền).
+   Nó học: "trong tình huống này, vào lệnh theo chiều này thì chạm TP hay SL trước".
+   Trước khi tin, nó phải có lãi trên những đoạn nến nằm SAU phần đã học (4 đoạn nối tiếp). */
+const ML_NAMES=["RSI","giá so với EMA50","EMA50 so với EMA200","đà 3 nến","đà 20 nến","thân nến","nến nhấn chìm","nến rút râu","khối lượng theo hướng"];
+const ML_MARGIN=0.06,ML_MIN_N=25,ML_MIN_AVG=0.12,ML_L2=0.02;
+const clip=(x,a)=>Math.max(-a,Math.min(a,x))/a;
+function mlFeatures(k,I){
+  const d=series(k),votes=IND.map(x=>x.f(d).v),vm=sma(d.vol,20);
+  return k.map((x,i)=>{
+    const a=I.atr[i]||1e-9,p=k[i-1]||x,row=votes.map(v=>v[i]);
+    const body=x.c-x.o,range=x.h-x.l||1e-9,upper=x.h-Math.max(x.o,x.c),lower=Math.min(x.o,x.c)-x.l;
+    row.push((I.rsi[i]-50)/50,clip((x.c-I.e50[i])/a,4),clip((I.e50[i]-I.e200[i])/a,8),
+      clip((x.c-k[Math.max(0,i-3)].c)/a,4),clip((x.c-k[Math.max(0,i-20)].c)/a,8),clip(body/a,2),
+      x.c>x.o&&p.c<p.o&&x.c>=p.o&&x.o<=p.c?1:x.c<x.o&&p.c>p.o&&x.c<=p.o&&x.o>=p.c?-1:0,
+      lower>0.6*range?1:upper>0.6*range?-1:0,
+      Math.sign(body)*Math.max(0,clip(x.v/(vm[i]||1)-1,3)));
+    return row;
+  });
+}
+function mlOutcomes(k,I){
+  const out=new Map();
+  for(let i=200;i<k.length-1;i++)for(const side of [1,-1]){
+    const entry=k[i+1].o,dist=S.set.atr*I.atr[i],o={side,entry,sl:entry-side*dist,tp:entry+side*dist*S.set.rr,status:"open"};
+    for(let j=i+1;j<k.length;j++){const r=step(o,k[j]);if(r){const R=net(side,entry,r.px,dist);out.set(i*side,{i,side,y:R>0?1:0,R,exit:j});break}}
+  }
+  return out;
+}
+/* Một mô hình dùng chung cho LONG và SHORT: SHORT là LONG soi gương, nên đỡ học vẹt theo một chiều giá */
+function mlTrain(F,list){
+  const D=F[0].length,N=list.length,X=new Float64Array(N*D),Y=new Float64Array(N),w=new Float64Array(D+1),m=new Float64Array(D+1),g=new Float64Array(D+1);
+  for(let n=0;n<N;n++){const s=list[n],f=F[s.i];for(let j=0;j<D;j++)X[n*D+j]=s.side*f[j];Y[n]=s.y}
+  for(let it=0;it<80;it++){
+    g.fill(0);
+    for(let n=0;n<N;n++){
+      const o=n*D;let z=w[D];for(let j=0;j<D;j++)z+=w[j]*X[o+j];
+      const e=1/(1+Math.exp(-z))-Y[n];
+      for(let j=0;j<D;j++)g[j]+=e*X[o+j];
+      g[D]+=e;
+    }
+    for(let j=0;j<=D;j++){m[j]=0.9*m[j]-0.2*(g[j]/(N||1)+(j<D?ML_L2*w[j]:0));w[j]+=m[j]}
+  }
+  return w;
+}
+function mlProb(w,f,side){let z=w[f.length];for(let j=0;j<f.length;j++)z+=w[j]*side*f[j];return 1/(1+Math.exp(-z))}
+/* need = tỷ lệ thắng tối thiểu để hoà vốn sau phí; chỉ vào lệnh khi mô hình thấy cao hơn hẳn mức đó */
+function mlSignal(w,f,price,dist){
+  const pl=mlProb(w,f,1),ps=mlProb(w,f,-1),need=(1+2*S.set.fee/100*price/dist)/(1+S.set.rr);
+  return {pl,ps,need,side:!tight(price,dist)&&Math.max(pl,ps)>need+ML_MARGIN?(pl>ps?1:-1):0};
+}
+function mlLearn(k){
+  const I=calc(k),F=mlFeatures(k,I),O=mlOutcomes(k,I),all=[...O.values()],n=k.length;
+  const start=200+Math.floor((n-200)*0.5),size=Math.ceil((n-start)/4),allow=(i,side)=>!S.set.trend||(k[i].c-I.e200[i])*side>=0;
+  let trades=0,wins=0,total=0,peak=0,dd=0,next=start;
+  for(let b=0;b<4;b++){
+    const from=start+b*size,to=Math.min(n-1,from+size),w=mlTrain(F,all.filter(s=>s.exit<from));
+    for(let i=Math.max(from,next);i<to;i++){
+      const side=mlSignal(w,F[i],k[i].c,S.set.atr*I.atr[i]).side;
+      if(!side||!allow(i,side))continue;
+      const t=O.get(i*side);if(!t){next=n;break}
+      trades++;total+=t.R;if(t.R>0)wins++;peak=Math.max(peak,total);dd=Math.max(dd,peak-total);
+      i=t.exit;next=t.exit+1;
+    }
+  }
+  const w=mlTrain(F,all),last=n-1,now=mlSignal(w,F[last],k[last].c,S.set.atr*I.atr[last]);
+  const pass=trades>=ML_MIN_N&&total/trades>ML_MIN_AVG;
+  const names=IND.map(x=>x.name).concat(ML_NAMES);
+  const top=names.map((name,j)=>({name,w:w[j],id:j<IND.length?IND[j].id:""})).sort((a,b)=>Math.abs(b.w)-Math.abs(a.w)).slice(0,6);
+  const picks=IND.map((x,j)=>({id:x.id,w:w[j]})).sort((a,b)=>Math.abs(b.w)-Math.abs(a.w)).slice(0,5).map(x=>x.id);
+  return {picks,side:pass&&allow(last,now.side)?now.side:0,pl:now.pl,ps:now.ps,need:now.need,pass,test:{n:trades,w:wins,sum:total,dd},top,candle:k[last].t,atr:I.atr[last],bars:n};
+}
+/* Lấy tối đa 4500 nến (3 lượt tải) rồi học; chỉ học lại khi có nến mới hoặc đổi cài đặt */
+const ML={},LEARNING={},MLERR={},pct=v=>Math.round(100*v)+"%";
+async function longBars(s,t){
+  const key="h"+s+t,e=CACHE[key];
+  if(e&&Date.now()<e.until)return e.k;
+  let all=await klines(s,t,1500),old=e&&e.k.length&&all.length?e.k.filter(x=>x.t<all[0].t):[];
+  if(old.length&&old[old.length-1].t+1.5*dur(t)>=all[0].t)all=old.concat(all);
+  else for(let i=1;i<3&&all.length===1500*i;i++)all=(await klines(s,t,1500,0,all[0].t-1)).concat(all);
+  const k=all.filter(x=>x.end<Date.now()).slice(-4500);
+  CACHE[key]={k,until:all.length?all[all.length-1].end+1000:0};
+  return k;
+}
+async function learn(s,t){
+  const key=s+t;
+  if(LEARNING[key])return LEARNING[key];
+  LEARNING[key]=(async()=>{
+    const k=await longBars(s,t),sig=[k.length?k[k.length-1].t:0,S.set.atr,S.set.rr,S.set.fee,S.set.trend].join();
+    if(ML[key]&&ML[key].sig===sig)return ML[key];
+    if(k.length<800)return ML[key]={sig,short:true,side:0};
+    await new Promise(r=>setTimeout(r,30));
+    return ML[key]=Object.assign(mlLearn(k),{sig});
+  })();
+  try{return await LEARNING[key]}finally{delete LEARNING[key]}
+}
+async function learnView(){
+  const s=S.sym,t=S.tf,key=s+t;
+  try{await learn(s,t);delete MLERR[key]}catch(e){MLERR[key]=e.message}
+  renderML();
+}
+function renderML(){
+  const key=S.sym+S.tf,M=ML[key];
+  let h="<b>🧠 Tự học · "+short(S.sym)+" "+S.tf;
+  if(MLERR[key])h+="</b><div class='r'>Chưa học được: "+esc(MLERR[key])+"</div>";
+  else if(!M)h+="</b><div class='m'>Đang học từ các nến đã đóng...</div>";
+  else if(M.short)h+="</b><div class='m'>Khung này chưa đủ 800 nến để học.</div>";
+  else{
+    const side=M.side,price=PRICE[S.sym],dist=S.set.atr*M.atr;
+    h+=": <span class='"+(side>0?"g":side<0?"r":"m")+"'>"+(side?nm(side):"CHỜ")+"</span></b>"+
+      "<div class='m'>Đã học "+M.bars+" nến. Khả năng thắng: LONG "+pct(M.pl)+" · SHORT "+pct(M.ps)+" (vào lệnh khi trên "+pct(M.need+ML_MARGIN)+")</div>"+
+      "<div>Thử trên nến chưa học: "+btText(M.test)+"</div>";
+    if(!M.pass)h+="<div>⛔ Chưa đủ lãi trên nến chưa học, nên chưa tin tín hiệu.</div>";
+    if(side&&price)h+="<p>Entry "+f(price)+"<br><span class='r'>SL "+f(price-side*dist)+"</span><br><span class='g'>TP "+f(price+side*dist*S.set.rr)+"</span></p><button class='"+(side>0?"long":"short")+"' data-act='mlenter'>Vào lệnh giả</button> ";
+    const list=w=>M.top.filter(x=>x.w*w>0).map(x=>x.name).join(", ");
+    h+="<div class='m'>"+(list(1)?"Học được là nên theo: "+list(1)+". ":"")+(list(-1)?"Nên làm ngược: "+list(-1)+".":"")+"</div>"+
+      "<button data-act='mlshow'>Hiện chỉ báo nó dùng lên biểu đồ</button>";
+  }
+  $("mlcard").innerHTML=h;
+}
 const SYMS=["BTCUSDT","ETHUSDT","XAUUSDT"],TFS=["1m","3m","5m","15m","30m","1h","2h","4h","6h","8h","12h","1d","1w"];
 const HIGH={"1m":"15m","3m":"15m","5m":"1h","15m":"1h","30m":"4h","1h":"4h","2h":"12h","4h":"1d","6h":"1d","8h":"1d","12h":"1d","1d":"1w","1w":"1w"};
 const DUR={m:6e4,h:36e5,d:864e5,w:6048e5},dur=t=>parseInt(t)*DUR[t.slice(-1)];
-const BOTS=[["auto","Tự chọn chỉ báo"],["mix","Tổng hợp 5 chỉ báo"],["ema","EMA 9/21 giao cắt"],["macd","MACD giao cắt"],["boll","Bollinger 20/2.2"],["brk","Phá đỉnh đáy 20 nến"],["ai","AI đọc biểu đồ"]];
+const BOTS=[["auto","Tự chọn chỉ báo"],["hoc","Tự học (máy học)"],["mix","Tổng hợp 5 chỉ báo"],["ema","EMA 9/21 giao cắt"],["macd","MACD giao cắt"],["boll","Bollinger 20/2.2"],["brk","Phá đỉnh đáy 20 nến"],["ai","AI đọc biểu đồ"]];
 const SET=[["capital","Vốn giả (USDT)"],["risk","Rủi ro mỗi lệnh (%)"],["lev","Đòn bẩy (x)"],["atr","SL = mấy lần ATR"],["rr","TP = mấy lần SL"],["fee","Phí + trượt giá mỗi chiều (%)"]];
 let S={run:false,sym:SYMS[0],tf:"15m",tab:"chart",bars:70,off:0,auto:true,ind:{ema50:true,boll:true,rsi:true},orders:[],hist:[],seen:{},bots:{},ai:{},ailog:[],set:{capital:1000,risk:1,lev:5,atr:1.5,rr:2,fee:0.07,trend:false,guard:true,tg:true}};
 try{S=Object.assign(S,JSON.parse(localStorage.getItem("bot4"))||{})}catch(e){}
 S.off=0;
-if(!S.set.aimodel)S.set.aimodel="haiku";
-BOTS.forEach(b=>{if(!S.bots[b[0]]){const tf=b[0]==="ai"?["4h"]:["15m","1h"];S.bots[b[0]]={on:b[0]==="mix"||b[0]==="auto",long:tf,short:tf.slice()}}});
+BOTS.forEach(b=>{if(!S.bots[b[0]]){const tf=b[0]==="ai"?["4h"]:["15m","1h"];S.bots[b[0]]={on:b[0]==="mix"||b[0]==="auto"||b[0]==="hoc",long:tf,short:tf.slice()}}});
 const $=id=>document.getElementById(id),PRICE={},CACHE={},OPEN={};
 let chart=null,F=null,busy=false,queue=[],lastErr="";
 function save(){try{localStorage.setItem("bot4",JSON.stringify(S))}catch(e){}}
@@ -209,8 +326,8 @@ async function api(path){
   if(!r.ok)throw new Error("Binance "+r.status);
   return r.json();
 }
-async function klines(s,t,limit,start){
-  const a=await api("klines?symbol="+s+"&interval="+t+"&limit="+limit+(start?"&startTime="+start:""));
+async function klines(s,t,limit,start,end){
+  const a=await api("klines?symbol="+s+"&interval="+t+"&limit="+limit+(start?"&startTime="+start:"")+(end?"&endTime="+end:""));
   return a.map(k=>({t:k[0],end:k[6],o:+k[1],h:+k[2],l:+k[3],c:+k[4],v:+k[5]}));
 }
 async function closed(s,t){
@@ -329,19 +446,19 @@ async function autoScan(){
       try{
         const k=await closed(s,t),n=k.length-1;if(n<200)continue;
         if(Date.now()-k[n].end>Math.max(9e4,Math.min(dur(t)/4,9e5)))continue;
-        const A=id==="auto"?analyze(k,true):null,I=A?A.I:calc(k),d=A?(A.why?0:A.sig[n]):signals(id,k,I)[n],key=id+s+t;
+        const M=id==="hoc"?await learn(s,t):null,A=id==="auto"?analyze(k,true):null,I=A?A.I:calc(k),d=M?(M.candle===k[n].t?M.side:0):A?(A.why?0:A.sig[n]):signals(id,k,I)[n],key=id+s+t;
         if(!d||S.seen[key]===k[n].t||!(d>0?b.long:b.short).includes(t))continue;
         const price=PRICE[s],dist=S.set.atr*I.atr[n];
         const skip=!price||(S.set.trend&&(k[n].c-I.e200[n])*d<0)||(S.set.guard&&(tight(price,dist)||await trendOf(s,t)!==d))||S.orders.some(o=>o.bot===id&&o.sym===s&&o.tf===t);
         S.seen[key]=k[n].t;
-        if(!skip)place({sym:s,tf:t,bot:id,side:d,ind:A?A.pick.map(indName).join(", "):"",status:"open",entry:price,sl:price-d*dist,tp:price+d*dist*S.set.rr});
+        if(!skip)place({sym:s,tf:t,bot:id,side:d,ind:M?M.picks.map(indName).join(", "):A?A.pick.map(indName).join(", "):"",status:"open",entry:price,sl:price-d*dist,tp:price+d*dist*S.set.rr});
       }catch(e){lastErr=e.message}
     }
   }
   save();
 }
 /* AI đọc biểu đồ: máy chủ gọi Claude, khoá AI không nằm trên điện thoại */
-const AIM={haiku:"Tiết kiệm (Haiku 5.5)",sonnet:"Kỹ hơn (Sonnet 5.6)"},CONF={thap:"thấp",vua:"vừa",cao:"cao"},PENDING={},AIERR={};
+const CONF={thap:"thấp",vua:"vừa",cao:"cao"},PENDING={},AIERR={};
 const esc=v=>String(v).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";"),r2=v=>Math.round(v*100)/100;
 const verdictText=v=>v==="CHO"?"CHỜ":v;
 const isStale=(r,t)=>Date.now()>=r.candle+2*dur(t);
@@ -362,7 +479,7 @@ async function askAI(s,t){
     const k=await closed(s,t),n=k.length-1;
     if(n<209)throw new Error("Khung này chưa đủ nến để hỏi AI.");
     const A=analyze(k,true),higher=await trendOf(s,t),price=+(await api("ticker/price?symbol="+s)).price;
-    const res=await fetch("/ai",{method:"POST",body:JSON.stringify({model:S.set.aimodel,data:aiData(s,t,k,A,higher,price)})});
+    const res=await fetch("/ai",{method:"POST",body:JSON.stringify({data:aiData(s,t,k,A,higher,price)})});
     const text=await res.text();let j=null;try{j=JSON.parse(text)}catch(e){}
     if(!res.ok||!j)throw new Error((j&&j.error)||"Lỗi AI "+res.status+": "+text.slice(0,100));
     const ind=IND.map(x=>x.id).filter(id=>j.indicators.includes(id));
@@ -381,9 +498,9 @@ function renderAI(){
   const key=S.sym+S.tf,r=S.ai[key],wait=!!PENDING[key];
   $("aiask").textContent=wait?"AI đang đọc biểu đồ... (có thể mất 1 phút)":"🤖 Hỏi AI đọc biểu đồ "+short(S.sym)+" "+S.tf;
   $("aiask").disabled=wait;
-  let h="<div class='wrap'>"+Object.keys(AIM).map(m=>"<button data-act='aimodel' data-v='"+m+"' class='"+(S.set.aimodel===m?"on":"")+"'>"+AIM[m]+"</button>").join("")+"</div>";
+  let h="";
   if(AIERR[key])h+="<div class='r'>⛔ "+esc(AIERR[key])+"</div>";
-  if(!r)h+="<div class='m'>AI đọc nến và 23 chỉ báo, tự chọn chỉ báo rồi trả lời LONG, SHORT hoặc CHỜ. Mỗi lần hỏi trừ tiền trong tài khoản API của bạn.</div>";
+  if(!r)h+="<div class='m'>AI đọc nến và 23 chỉ báo, tự chọn chỉ báo rồi trả lời LONG, SHORT hoặc CHỜ. Dùng AI miễn phí của Cloudflare, mỗi ngày được khoảng vài chục lần.</div>";
   else{
     const side=r.verdict==="LONG"?1:r.verdict==="SHORT"?-1:0,stale=isStale(r,S.tf),p=aiPlan(r,PRICE[S.sym]||r.price);
     h+="<p><b>AI · "+short(S.sym)+" "+S.tf+": <span class='"+(side>0?"g":side<0?"r":"m")+"'>"+verdictText(r.verdict)+"</span></b> <span class='m'>tin cậy "+esc(CONF[r.confidence]||r.confidence)+"</span></p>";
@@ -398,7 +515,7 @@ function renderAI(){
     if(stale)h+="<div>⚠️ Đã có nến mới đóng, câu trả lời này đã cũ. Bấm hỏi lại.</div>";
     else if(side&&!p&&aiValid(r,side))h+="<div>⚠️ Giá đã lệch khỏi mức AI đưa, không nên vào lệnh này.</div>";
     h+="<div class='wrap'>"+(p&&!stale?"<button class='"+(side>0?"long":"short")+"' data-act='aienter'>Vào lệnh giả theo AI</button>":"")+"<button data-act='aiview'>"+(r.show?"Ẩn trên biểu đồ":"Hiện trên biểu đồ")+"</button></div>"+
-      "<p class='m'>"+new Date(r.time).toLocaleTimeString("vi-VN")+" · "+(r.model.includes("haiku")?"Haiku 5.5":"Sonnet 5.6")+" · phí ≈ "+Number(r.usd).toFixed(4)+" USD · đã dùng "+r.used+"/"+r.limit+" lượt ngày đó</p>";
+      "<p class='m'>"+new Date(r.time).toLocaleTimeString("vi-VN")+" · "+esc(r.free?"AI miễn phí "+r.model:r.model+" · phí ≈ "+Number(r.usd).toFixed(4)+" USD")+" · đã dùng "+r.used+"/"+r.limit+" lượt ngày đó</p>";
   }
   $("aicard").innerHTML=h;
 }
@@ -450,6 +567,7 @@ async function loadChart(){
   if(s!==S.sym||t!==S.tf)return;
   chart={s,t,all,price:all[all.length-1].c};
   await paint();
+  renderML();safe(learnView);
 }
 function renderInd(){
   const shown=chart&&chart.shown?chart.shown:[];
@@ -564,7 +682,7 @@ function renderBots(){
     const b=S.bots[id],row=side=>"<div class='wrap'>"+chips(TFS,t=>b[side].includes(t),"bt","data-id='"+id+"' data-side='"+side+"'")+"</div>";
     return "<div class='card'><div class='head'><b>"+(i+1)+". "+name+"</b><button data-act='bon' data-id='"+id+"' class='"+(b.on?"on":"")+"'>"+(b.on?"Đang bật":"Đang tắt")+"</button></div>"+
       "<details data-id='"+id+"' "+(OPEN[id]?"open":"")+"><summary>LONG "+(b.long.join(" ")||"tắt")+" · SHORT "+(b.short.join(" ")||"tắt")+"</summary><p class='g'>Khung LONG</p>"+row("long")+"<p class='r'>Khung SHORT</p>"+row("short")+"</details>"+
-      (id==="ai"?"<p class='m'>Mỗi nến đóng là một lần hỏi AI tốn tiền ("+AIM[S.set.aimodel]+", đổi ở tab Biểu đồ). 3 mã khung 4h = tối đa 18 lần/ngày, khung 1h = 72 lần. Mặc định máy chủ chặn ở 30 lần/ngày.</p><div id='ailog'>"+aiLogHtml()+"</div>":
+      (id==="ai"?"<p class='m'>Mỗi nến đóng là một lần hỏi AI. Mặc định tối đa 30 lần/ngày: 3 mã khung 4h = 18 lần, khung 1h = 72 lần nên sẽ hết lượt giữa chừng.</p><div id='ailog'>"+aiLogHtml()+"</div>":
       "<button data-act='test' data-id='"+id+"'>Kiểm thử trên "+short(S.sym)+"</button><div id='bk-"+id+"'></div>")+"</div>";
   }).join("")+"<p class='m'>Bot chỉ tự vào lệnh giả khi nút “Bật bot” ở trên cùng đang chạy.</p>";
   document.querySelectorAll("details").forEach(d=>d.ontoggle=()=>{OPEN[d.dataset.id]=d.open});
@@ -573,7 +691,10 @@ async function testBot(id){
   const b=S.bots[id],box=$("bk-"+id),s=S.sym,out=[];box.textContent="Đang kiểm thử...";
   for(const t of TFS.filter(t=>b.long.includes(t)||b.short.includes(t))){
     const k=await closed(s,t),I=calc(k);
-    if(id==="auto"){
+    if(id==="hoc"){
+      const M=await learn(s,t);
+      out.push("<div>"+t+": "+(M.short?"chưa đủ nến để học":btText(M.test)+(M.pass?" · đạt":" · chưa đạt, bot sẽ chờ"))+"</div>");
+    }else if(id==="auto"){
       const A=analyze(k,true);
       out.push("<div>"+t+": "+(A.pick.length?A.pick.map(indName).join(", ")+"<br>Kiểm lại: "+btText(A.test):"không chỉ báo nào đạt")+"</div>");
     }else out.push("<div>"+t+": "+btText(backtest(k,I,signals(id,k,I),d=>(d>0?b.long:b.short).includes(t)))+"</div>");
@@ -629,7 +750,7 @@ async function tick(){
 }
 function show(){
   head();
-  if(S.tab==="chart"){if(!chart)$("review").textContent="Đang phân tích...";draw();renderInd();renderAI();safe(loadChart)}
+  if(S.tab==="chart"){if(!chart)$("review").textContent="Đang phân tích...";draw();renderInd();renderAI();renderML();safe(loadChart)}
   if(S.tab==="bot")renderBots();
   if(S.tab==="orders")renderOrders();
   if(S.tab==="set")renderSettings();
@@ -646,7 +767,13 @@ const ACT={
     });
     renderAI();
   },
-  aimodel(v){S.set.aimodel=v;renderAI()},
+  mlenter(){
+    const M=ML[S.sym+S.tf],price=PRICE[S.sym];if(!M||!M.side||!price||!chart||chart.s!==S.sym)return;
+    const side=M.side,d=S.set.atr*M.atr;
+    F={sym:S.sym,tf:S.tf,side,type:"now",entry:f(price),sl:f(price-side*d),tp:f(price+side*d*S.set.rr),bot:"hoc",ind:M.picks.map(indName).join(", ")};
+    renderForm();$("form").scrollIntoView({block:"nearest"});
+  },
+  mlshow(){const M=ML[S.sym+S.tf];if(!M||!M.picks)return;hideAI();S.auto=false;S.ind={};M.picks.forEach(id=>S.ind[id]=true);safe(paint);$("cv").scrollIntoView({block:"nearest"})},
   aiview(){const r=S.ai[S.sym+S.tf];if(r){r.show=!r.show;renderAI();safe(paint)}},
   aienter(){
     const r=S.ai[S.sym+S.tf],p=r&&aiPlan(r,PRICE[S.sym]||r.price);
@@ -716,6 +843,9 @@ awake();show();tick();setInterval(tick,30000);
 `;
 
 const AI_IDS = "ema921,ema50,sma,st,psar,ichi,vwap,boll,kelt,donch,rsi,macd,stoch,srsi,cci,wr,adx,roc,aroon,mfi,obv,cmf,vol".split(",");
+// AI miễn phí của Cloudflare (không cần thẻ): thử lần lượt từng mô hình
+const AI_FREE = ["@cf/openai/gpt-oss-120b", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"];
+const AI_FORMAT = 'Chỉ trả về đúng một đối tượng JSON, không thêm chữ nào khác, theo mẫu: {"verdict":"LONG hoặc SHORT hoặc CHO","confidence":"thap hoặc vua hoặc cao","indicators":["id"],"entry":0,"sl":0,"tp":0,"reason":"...","risk":"..."}. indicators chỉ lấy từ các id: ' + AI_IDS.join(", ") + ".";
 const AI_MODELS = {
   haiku: { id: "claude-haiku-5-5", effort: "medium", in: 0.1, out: 0.5 },     // giá USD / 1 triệu token
   sonnet: { id: "claude-sonnet-5-6", effort: "low", in: 2, out: 10 }
@@ -755,28 +885,57 @@ function aiError(status, out) {
   if (status >= 500) return "Máy chủ AI đang bận. Thử lại sau.";
   return "Lỗi AI " + status + ": " + msg.slice(0, 200);
 }
-async function askAI(req, env) {
-  const key = (env.ANTHROPIC_KEY || "").trim();
-  if (!key) return json({ error: "Chưa có khoá AI. Vào Cloudflare, thêm secret tên ANTHROPIC_KEY." }, 400);
-  let body;
-  try { body = JSON.parse(await req.text()); } catch { return json({ error: "Dữ liệu gửi lên bị lỗi." }, 400); }
-  const data = body && body.data ? JSON.stringify(body.data) : "";
-  if (!data || data.length > 30000) return json({ error: "Dữ liệu gửi AI không hợp lệ." }, 400);
-  const model = AI_MODELS[body.model] || AI_MODELS.haiku;
-
-  // Giới hạn số lần gọi mỗi ngày (UTC) để không tốn tiền ngoài ý muốn
-  const set = parseInt(env.AI_LIMIT ?? "", 10), limit = set >= 0 ? set : 30;
-  const counter = "ai:" + new Date().toISOString().slice(0, 10);
-  const used = Number(await env.KV.get(counter)) || 0;
-  if (used >= limit) return json({ error: "Đã hết " + limit + " lượt hỏi AI hôm nay. Có lượt mới từ 7:00 sáng giờ Việt Nam (9:00 giờ Hàn).", capped: true }, 429);
-  const count = n => env.KV.put(counter, String(n), { expirationTtl: 172800 });
-  await count(used + 1);
-
+// Đọc chữ trả lời: mỗi mô hình Cloudflare trả về một kiểu khác nhau
+function textOf(out) {
+  if (!out) return "";
+  if (typeof out === "string") return out;
+  if (out.response) return typeof out.response === "string" ? out.response : JSON.stringify(out.response);
+  if (out.choices) return out.choices[0]?.message?.content || out.choices[0]?.text || "";
+  if (out.output_text) return out.output_text;
+  return (out.output || []).filter(o => o.type === "message").flatMap(o => o.content || []).map(c => c.text || "").join("");
+}
+// Kiểm tra câu trả lời trước khi đưa về điện thoại
+function parseAnswer(text) {
+  let j;
+  try { j = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)); } catch { return null; }
+  const verdict = String(j?.verdict || "").trim().toUpperCase().replace("CHỜ", "CHO");
+  if (!["LONG", "SHORT", "CHO"].includes(verdict)) return null;
+  const num = v => Number.isFinite(Number(v)) ? Number(v) : 0;
+  return {
+    verdict, confidence: ["thap", "vua", "cao"].includes(j.confidence) ? j.confidence : "thap",
+    indicators: (Array.isArray(j.indicators) ? j.indicators : []).filter(x => AI_IDS.includes(x)).slice(0, 8),
+    entry: num(j.entry), sl: num(j.sl), tp: num(j.tp),
+    reason: String(j.reason || "").slice(0, 600), risk: String(j.risk || "").slice(0, 600)
+  };
+}
+async function freeAI(env, data) {
+  let error = "AI miễn phí trả lời sai định dạng. Thử lại.", answered = "";
+  const system = AI_SYSTEM + "\n" + AI_FORMAT;
+  const chat = { messages: [{ role: "system", content: system }, { role: "user", content: data }], max_tokens: 4000 };
+  // tài liệu Cloudflare ghi 2 kiểu gọi cho gpt-oss: messages, hoặc instructions + input. Thử cả hai rồi mới sang model dự phòng
+  const tries = [[AI_FREE[0], chat], [AI_FREE[0], { instructions: system, input: data }], [AI_FREE[1], chat]];
+  for (const [model, input] of tries) {
+    if (model === answered) continue;          // model đã trả lời rồi (nhưng hỏng) thì không tốn thêm lượt cho nó
+    try {
+      const out = await env.AI.run(model, input);
+      answered = model;
+      const answer = parseAnswer(textOf(out));
+      if (answer) return { ...answer, model: model.split("/").pop(), free: true, usd: 0 };
+    } catch (e) {
+      const msg = String(e?.message || e);
+      if (/neurons|4006/i.test(msg)) return { error: "Đã hết lượt AI miễn phí hôm nay của Cloudflare. Có lượt mới từ 7:00 sáng giờ Việt Nam (9:00 giờ Hàn)." };
+      error = "Lỗi AI miễn phí: " + msg.slice(0, 200);
+    }
+  }
+  return { error };
+}
+async function claudeAI(env, data) {
+  const model = AI_MODELS[env.AI_MODEL] || AI_MODELS.haiku;
   let res, out;
   try {
     res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
-      headers: { "x-api-key": key, "anthropic-version": "2026-10-21", "content-type": "application/json" },
+      headers: { "x-api-key": env.ANTHROPIC_KEY.trim(), "anthropic-version": "2026-10-21", "content-type": "application/json" },
       body: JSON.stringify({
         model: model.id,
         max_tokens: 8000,
@@ -786,22 +945,37 @@ async function askAI(req, env) {
       })
     });
     out = await res.json();
-  } catch {
-    await count(used);
-    return json({ error: "Không gọi được AI. Kiểm tra mạng rồi thử lại." }, 502);
-  }
-  if (!res.ok) {                    // lỗi từ API thì không tính lượt
-    await count(used);
-    return json({ error: aiError(res.status, out) }, 502);
-  }
-  if (out.stop_reason === "refusal") return json({ error: "AI từ chối trả lời lần này." }, 502);
-  if (out.stop_reason === "max_tokens") return json({ error: "Câu trả lời của AI bị cắt giữa chừng. Thử lại." }, 502);
-  let answer;
-  try { answer = JSON.parse((out.content || []).filter(b => b.type === "text").map(b => b.text).join("")); }
-  catch { return json({ error: "AI trả lời sai định dạng. Thử lại." }, 502); }
+  } catch { return { error: "Không gọi được AI. Kiểm tra mạng rồi thử lại." }; }
+  if (!res.ok) return { error: aiError(res.status, out) };
+  if (out.stop_reason === "refusal") return { error: "AI từ chối trả lời lần này.", billed: true };
+  if (out.stop_reason === "max_tokens") return { error: "Câu trả lời của AI bị cắt giữa chừng. Thử lại.", billed: true };
+  const answer = parseAnswer((out.content || []).filter(b => b.type === "text").map(b => b.text).join(""));
+  if (!answer) return { error: "AI trả lời sai định dạng. Thử lại.", billed: true };
   const u = out.usage || {};
-  const usd = ((u.input_tokens || 0) * model.in + (u.output_tokens || 0) * model.out) / 1e6;
-  return json({ ...answer, model: model.id, usd, used: used + 1, limit });
+  return { ...answer, model: model.id, usd: ((u.input_tokens || 0) * model.in + (u.output_tokens || 0) * model.out) / 1e6 };
+}
+async function askAI(req, env) {
+  const claude = !!(env.ANTHROPIC_KEY || "").trim();
+  if (!claude && !env.AI) return json({ error: "AI miễn phí chưa được bật trên máy chủ (thiếu [ai] trong wrangler.toml)." }, 400);
+  let body;
+  try { body = JSON.parse(await req.text()); } catch { return json({ error: "Dữ liệu gửi lên bị lỗi." }, 400); }
+  const data = body && body.data ? JSON.stringify(body.data) : "";
+  if (!data || data.length > 30000) return json({ error: "Dữ liệu gửi AI không hợp lệ." }, 400);
+
+  // Giới hạn số lần gọi mỗi ngày (UTC)
+  const set = parseInt(env.AI_LIMIT ?? "", 10), limit = set >= 0 ? set : 30;
+  const counter = "ai:" + new Date().toISOString().slice(0, 10);
+  const used = Number(await env.KV.get(counter)) || 0;
+  if (used >= limit) return json({ error: "Đã hết " + limit + " lượt hỏi AI hôm nay. Có lượt mới từ 7:00 sáng giờ Việt Nam (9:00 giờ Hàn).", capped: true }, 429);
+  const count = n => env.KV.put(counter, String(n), { expirationTtl: 172800 });
+  await count(used + 1);
+
+  const result = claude ? await claudeAI(env, data) : await freeAI(env, data);
+  if (result.error) {
+    if (!result.billed) await count(used);      // lỗi mà không mất tiền thì không tính lượt
+    return json({ error: result.error }, 502);
+  }
+  return json({ ...result, used: used + 1, limit });
 }
 export default {
   async scheduled() {},
