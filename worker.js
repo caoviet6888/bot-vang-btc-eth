@@ -31,7 +31,7 @@ function signal(k){
 }
 async function send(text){
   const r=await fetch("/send",{method:"POST",body:text});
-  if(!r.ok)throw new Error("Telegram lỗi "+r.status);
+    if(!r.ok)throw new Error("Telegram lỗi "+r.status+" "+await r.text());
 }
 const name=s=>s===1?"LONG":"SHORT",f=v=>v.toFixed(2);
 const line=t=>name(t.side)+" · Entry "+f(t.entry)+" · SL "+f(t.sl)+" · TP "+f(t.tp);
@@ -90,9 +90,9 @@ export default {
       if (req.headers.get("origin") !== new URL(req.url).origin) return new Response("Từ chối", { status: 403 });
       const r = await fetch(`https://api.telegram.org/bot${env.TG_TOKEN}/sendMessage`, {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ chat_id: env.TG_CHAT, text: (await req.text()).slice(0, 1000) })
+        env.TG_CHAT.trim(),
       });
-      return new Response(null, { status: r.status });
+          return new Response(await r.text(), { status: r.status });
     }
     const js = path === "/app.js";
     return new Response(js ? APP : PAGE, {
