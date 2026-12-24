@@ -9,3 +9,5 @@ id = "c5a404acc3e94762ac61b2a9ccfb00a0"
 
 [triggers]
 crons = ["*/5 * * * *"]
+[placement]
+region = "aws:ap-southeast-1"
